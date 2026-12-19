@@ -132,6 +132,20 @@ fn parse_custom_app(words: &str, custom_apps: &[CustomApp]) -> Result<Intent, St
     ))
 }
 
+pub fn parse_chat_prompt(input: &str) -> Option<String> {
+    let trimmed = input.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    for prefix in ["ask ", "chat ", "hey futaba ", "futaba "] {
+        if lower.starts_with(prefix) {
+            let rest = trimmed[prefix.len()..].trim();
+            if !rest.is_empty() {
+                return Some(rest.to_string());
+            }
+        }
+    }
+    None
+}
+
 pub fn parse_voice(input: &str, custom_apps: &[CustomApp]) -> Result<VoiceInput, String> {
     let words = normalize_phrase(input);
     if words.is_empty() {
@@ -235,5 +249,10 @@ mod tests {
             parse_voice("be quiet", &custom),
             Ok(VoiceInput::StopSpeaking)
         );
+        assert_eq!(
+            parse_chat_prompt("ask what is rust"),
+            Some("what is rust".into())
+        );
+        assert_eq!(parse_chat_prompt("open chrome"), None);
     }
 }

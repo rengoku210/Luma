@@ -1,5 +1,7 @@
 use crate::{
     audio::{self, Recorder},
+    cred,
+    gemini::{self, GeminiError, SessionBudget},
     hotkey::{self, HoldAction, HoldTracker},
     insertion::{self, InsertionPlan, PreviewReason, TargetSnapshot},
     intent::{self, App, Intent, VoiceInput},
@@ -14,6 +16,10 @@ use crate::{
 use std::{
     cell::{RefCell, RefMut},
     ptr::{null, null_mut},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Instant,
 };
 use windows_sys::Win32::{
@@ -34,6 +40,7 @@ const WAKE_DETECTED: u32 = WM_APP + 5;
 const VOICE_DONE: u32 = WM_APP + 6;
 const TTS_DONE: u32 = WM_APP + 7;
 const WAKE_ERROR: u32 = WM_APP + 8;
+const GEMINI_DONE: u32 = WM_APP + 9;
 const BLINK: usize = 1;
 const VERIFY: usize = 2;
 const STUCK_KEY: usize = 3;
@@ -62,10 +69,16 @@ const SETTINGS_ALIAS_EDIT: usize = 56;
 const SETTINGS_ALIAS_PICK: usize = 57;
 const SETTINGS_ALIAS_REMOVE: usize = 58;
 const SETTINGS_ALIAS_LIST: usize = 59;
+const SETTINGS_CLOUD_CHK: usize = 60;
+const SETTINGS_KEY_EDIT: usize = 61;
+const SETTINGS_KEY_SAVE: usize = 62;
+const SETTINGS_KEY_CLEAR: usize = 63;
+const SETTINGS_MODEL_EDIT: usize = 64;
 const SCALE: i32 = 3;
 const SIZE: i32 = 48 * SCALE;
 
 const BS_AUTOCHECKBOX_U32: u32 = 0x0003;
+const ES_PASSWORD_U32: u32 = 0x0020;
 const BM_GETCHECK_U32: u32 = 0x00F0;
 const BM_SETCHECK_U32: u32 = 0x00F1;
 const LBS_NOTIFY_U32: u32 = 0x0001;
@@ -78,6 +91,12 @@ const LB_GETTEXTLEN_U32: u32 = 0x018A;
 struct TranscriptJob {
     target: TargetSnapshot,
     result: Result<String, String>,
+}
+
+struct GeminiJob {
+    query: String,
+    spoken: bool,
+    result: Result<String, GeminiError>,
 }
 
 struct State {
@@ -98,6 +117,10 @@ struct State {
     settings_tts_chk: HWND,
     settings_alias_edit: HWND,
     settings_alias_list: HWND,
+    settings_cloud_chk: HWND,
+    settings_key_status: HWND,
+    settings_key_edit: HWND,
+    settings_model_edit: HWND,
     settings_mic_status: HWND,
     settings_status: HWND,
     blink: bool,
@@ -120,6 +143,9 @@ struct State {
     wake: WakeHandle,
     voice_capture: Option<VoiceCapture>,
     voice_gen: u64,
+    gemini_budget: SessionBudget,
+    gemini_gen: u64,
+    gemini_cancel: Option<Arc<AtomicBool>>,
 }
 impl State {
     fn new(settings: Settings, speech_caps: SpeechCapabilities) -> Self {
@@ -144,6 +170,10 @@ impl State {
             settings_tts_chk: null_mut(),
             settings_alias_edit: null_mut(),
             settings_alias_list: null_mut(),
+            settings_cloud_chk: null_mut(),
+            settings_key_status: null_mut(),
+            settings_key_edit: null_mut(),
+            settings_model_edit: null_mut(),
             settings_mic_status: null_mut(),
             settings_status: null_mut(),
             blink: false,
@@ -166,6 +196,9 @@ impl State {
             wake,
             voice_capture: None,
             voice_gen: 0,
+            gemini_budget: SessionBudget::new(),
+            gemini_gen: 0,
+            gemini_cancel: None,
         }
     }
 }
@@ -609,7 +642,7 @@ unsafe fn create_settings_window(
             CW_USEDEFAULT,
             CW_USEDEFAULT,
             520,
-            455,
+            575,
             null_mut(),
             null_mut(),
             instance,
@@ -796,9 +829,100 @@ unsafe fn create_settings_window(
                 x: 16,
                 y: 258,
                 w: 472,
-                h: 74,
+                h: 64,
             },
             SETTINGS_ALIAS_LIST,
+        );
+        state.settings_cloud_chk = child(
+            state.settings_win,
+            "BUTTON",
+            "Allow Gemini Live cloud conversation (explicit prompts only)",
+            BS_AUTOCHECKBOX_U32 | WS_TABSTOP,
+            ChildRect {
+                x: 16,
+                y: 332,
+                w: 472,
+                h: 22,
+            },
+            SETTINGS_CLOUD_CHK,
+        );
+        state.settings_key_status = child(
+            state.settings_win,
+            "STATIC",
+            cred::key_source().label(),
+            0,
+            ChildRect {
+                x: 16,
+                y: 358,
+                w: 472,
+                h: 18,
+            },
+            0,
+        );
+        state.settings_key_edit = child(
+            state.settings_win,
+            "EDIT",
+            "",
+            WS_BORDER | ES_AUTOHSCROLL as u32 | ES_PASSWORD_U32 | WS_TABSTOP,
+            ChildRect {
+                x: 16,
+                y: 380,
+                w: 244,
+                h: 26,
+            },
+            SETTINGS_KEY_EDIT,
+        );
+        let key_save_btn = child(
+            state.settings_win,
+            "BUTTON",
+            "Save Key",
+            WS_TABSTOP,
+            ChildRect {
+                x: 268,
+                y: 380,
+                w: 106,
+                h: 26,
+            },
+            SETTINGS_KEY_SAVE,
+        );
+        let key_clear_btn = child(
+            state.settings_win,
+            "BUTTON",
+            "Clear Key",
+            WS_TABSTOP,
+            ChildRect {
+                x: 382,
+                y: 380,
+                w: 106,
+                h: 26,
+            },
+            SETTINGS_KEY_CLEAR,
+        );
+        let model_lbl = child(
+            state.settings_win,
+            "STATIC",
+            "Gemini model:",
+            0,
+            ChildRect {
+                x: 16,
+                y: 416,
+                w: 104,
+                h: 20,
+            },
+            0,
+        );
+        state.settings_model_edit = child(
+            state.settings_win,
+            "EDIT",
+            &state.settings.gemini_model,
+            WS_BORDER | ES_AUTOHSCROLL as u32 | WS_TABSTOP,
+            ChildRect {
+                x: 124,
+                y: 412,
+                w: 364,
+                h: 26,
+            },
+            SETTINGS_MODEL_EDIT,
         );
         let save_btn = child(
             state.settings_win,
@@ -807,7 +931,7 @@ unsafe fn create_settings_window(
             WS_TABSTOP | BS_DEFPUSHBUTTON as u32,
             ChildRect {
                 x: 16,
-                y: 342,
+                y: 452,
                 w: 96,
                 h: 30,
             },
@@ -820,7 +944,7 @@ unsafe fn create_settings_window(
             WS_TABSTOP,
             ChildRect {
                 x: 122,
-                y: 342,
+                y: 452,
                 w: 96,
                 h: 30,
             },
@@ -833,9 +957,9 @@ unsafe fn create_settings_window(
             0,
             ChildRect {
                 x: 16,
-                y: 380,
+                y: 492,
                 w: 472,
-                h: 30,
+                h: 32,
             },
             0,
         );
@@ -854,6 +978,13 @@ unsafe fn create_settings_window(
             pick_btn,
             rem_btn,
             state.settings_alias_list,
+            state.settings_cloud_chk,
+            state.settings_key_status,
+            state.settings_key_edit,
+            key_save_btn,
+            key_clear_btn,
+            model_lbl,
+            state.settings_model_edit,
             save_btn,
             close_btn,
             state.settings_status,
@@ -1034,6 +1165,20 @@ unsafe fn refresh_settings_controls(s: &State) {
                 line.as_ptr() as isize,
             );
         }
+        SendMessageW(
+            s.settings_cloud_chk,
+            BM_SETCHECK_U32,
+            usize::from(s.settings.cloud_disclosed),
+            0,
+        );
+        SetWindowTextW(
+            s.settings_key_status,
+            wide(cred::key_source().label()).as_ptr(),
+        );
+        SetWindowTextW(
+            s.settings_model_edit,
+            wide(&s.settings.gemini_model).as_ptr(),
+        );
     }
 }
 
@@ -1097,11 +1242,97 @@ unsafe fn execute_parsed_intent(s: &mut State, intent: Intent, spoken: bool) {
     }
 }
 
+unsafe fn cancel_gemini(s: &mut State) {
+    s.gemini_gen += 1;
+    if let Some(flag) = s.gemini_cancel.take() {
+        flag.store(true, Ordering::Release);
+    }
+}
+
+unsafe fn ensure_cloud_consent(s: &mut State) -> bool {
+    if s.settings.cloud_disclosed {
+        return true;
+    }
+    unsafe {
+        let msg = wide(
+            "Luma uses Google's Gemini Live API to answer conversational questions.\n\n\
+             Only your explicit prompt (never background room audio) is sent when invoked.\n\n\
+             Allow Gemini cloud replies?",
+        );
+        let choice = MessageBoxW(
+            s.pet,
+            msg.as_ptr(),
+            wide("Luma · Cloud Privacy Notice").as_ptr(),
+            MB_YESNO | MB_ICONINFORMATION | MB_SETFOREGROUND,
+        );
+        if choice == IDYES {
+            s.settings.cloud_disclosed = true;
+            let _ = s.settings.save();
+            refresh_settings_controls(s);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+unsafe fn start_gemini_turn(s: &mut State, question: String, spoken: bool) {
+    unsafe {
+        let Some((api_key, _)) = cred::load_api_key() else {
+            let msg = "Gemini API key not configured. Add it in Settings or set GEMINI_API_KEY; local commands still work.";
+            reply(s, msg);
+            if spoken {
+                speak_if_enabled(s, msg);
+            }
+            return;
+        };
+        if !ensure_cloud_consent(s) {
+            let msg = "Gemini cloud replies stayed off. Local commands and dictation still work.";
+            reply(s, msg);
+            if spoken {
+                speak_if_enabled(s, msg);
+            }
+            return;
+        }
+        if let Err(backoff_msg) = s.gemini_budget.check_can_send(Instant::now()) {
+            reply(s, &backoff_msg);
+            if spoken {
+                speak_if_enabled(s, &backoff_msg);
+            }
+            return;
+        }
+
+        cancel_gemini(s);
+        let my_gen = s.gemini_gen;
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        s.gemini_cancel = Some(Arc::clone(&cancel_flag));
+        let model = s.settings.gemini_model.clone();
+        let history = s.gemini_budget.snapshot_history();
+        let pet_addr = s.pet as usize;
+
+        reply(s, "Thinking…");
+        std::thread::spawn(move || {
+            let result = gemini::ask_turn(&api_key, &model, &history, &question, &cancel_flag);
+            let job = Box::into_raw(Box::new(GeminiJob {
+                query: question,
+                spoken,
+                result,
+            }));
+            PostMessageW(pet_addr as HWND, GEMINI_DONE, my_gen as usize, job as isize);
+        });
+    }
+}
+
 unsafe fn submit(s: &mut State) {
     unsafe {
         s.tts.stop_now();
+        cancel_gemini(s);
         cancel(s);
         let raw = read_control_text(s.edit);
+        if let Some(question) = intent::parse_chat_prompt(&raw) {
+            start_gemini_turn(s, question, false);
+            return;
+        }
         match intent::parse_with_custom(&raw, &s.settings.custom_apps) {
             Ok(intent) => execute_parsed_intent(s, intent, false),
             Err(error) => reply(s, &error),
@@ -1125,10 +1356,12 @@ unsafe fn handle_voice_transcript(s: &mut State, raw_text: &str) {
         match intent::parse_voice(&cleaned, &s.settings.custom_apps) {
             Ok(VoiceInput::StopSpeaking) => {
                 s.tts.stop_now();
+                cancel_gemini(s);
                 reply(s, "Stopped speaking.");
             }
             Ok(VoiceInput::MuteMic) => {
                 s.tts.stop_now();
+                cancel_gemini(s);
                 s.settings.mic_muted = true;
                 let _ = s.settings.save();
                 sync_audio_and_ui(s);
@@ -1139,11 +1372,7 @@ unsafe fn handle_voice_transcript(s: &mut State, raw_text: &str) {
                 execute_parsed_intent(s, intent, true);
             }
             Ok(VoiceInput::Conversation(q)) => {
-                let msg = format!(
-                    "Heard \"{q}\". Cloud AI isn't enabled here; try Time, Open Notepad, Open Brave, or a Settings app alias."
-                );
-                reply(s, &msg);
-                speak_if_enabled(s, &msg);
+                start_gemini_turn(s, q, true);
             }
             Err(err) => {
                 reply(s, &err);
@@ -1156,6 +1385,7 @@ unsafe fn handle_voice_transcript(s: &mut State, raw_text: &str) {
 unsafe fn start_voice_command(s: &mut State) {
     unsafe {
         s.tts.stop_now();
+        cancel_gemini(s);
         if s.listening {
             return;
         }
@@ -1370,6 +1600,7 @@ unsafe extern "system" fn command_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARA
                         SEND => submit(&mut s),
                         CANCEL => {
                             s.tts.stop_now();
+                            cancel_gemini(&mut s);
                             cancel_voice_command(&mut s);
                             cancel(&mut s);
                         }
@@ -1408,6 +1639,7 @@ unsafe fn hide_preview(s: &mut State) {
 unsafe fn start_dictation(s: &mut State) {
     unsafe {
         s.tts.stop_now();
+        cancel_gemini(s);
         cancel_voice_command(s);
         if s.settings.mic_muted {
             s.hold.reset();
@@ -1553,15 +1785,23 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPAR
             WM_COMMAND => {
                 if let Some(mut s) = state(hwnd) {
                     match w & 0xffff {
-                        SETTINGS_WAKE_CHK | SETTINGS_MUTE_CHK | SETTINGS_TTS_CHK => {
+                        SETTINGS_WAKE_CHK | SETTINGS_MUTE_CHK | SETTINGS_TTS_CHK
+                        | SETTINGS_CLOUD_CHK => {
                             s.settings.wake_enabled =
                                 SendMessageW(s.settings_wake_chk, BM_GETCHECK_U32, 0, 0) != 0;
                             s.settings.mic_muted =
                                 SendMessageW(s.settings_mute_chk, BM_GETCHECK_U32, 0, 0) != 0;
                             s.settings.tts_enabled =
                                 SendMessageW(s.settings_tts_chk, BM_GETCHECK_U32, 0, 0) != 0;
+                            s.settings.cloud_disclosed =
+                                SendMessageW(s.settings_cloud_chk, BM_GETCHECK_U32, 0, 0) != 0;
+                            if !s.settings.cloud_disclosed {
+                                cancel_gemini(&mut s);
+                                s.gemini_budget.clear_history();
+                            }
                             if s.settings.mic_muted {
                                 s.tts.stop_now();
+                                cancel_gemini(&mut s);
                                 cancel_voice_command(&mut s);
                             }
                             if !s.settings.tts_enabled {
@@ -1570,6 +1810,38 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPAR
                             let _ = s.settings.save();
                             sync_audio_and_ui(&s);
                         }
+                        SETTINGS_KEY_SAVE => {
+                            let raw_key = read_control_text(s.settings_key_edit);
+                            match cred::save_api_key(&raw_key) {
+                                Ok(()) => {
+                                    SetWindowTextW(s.settings_key_edit, wide("").as_ptr());
+                                    refresh_settings_controls(&s);
+                                    SetWindowTextW(
+                                        s.settings_status,
+                                        wide("Saved API key to Windows Credential Manager.")
+                                            .as_ptr(),
+                                    );
+                                }
+                                Err(e) => {
+                                    SetWindowTextW(s.settings_status, wide(&e).as_ptr());
+                                }
+                            }
+                        }
+                        SETTINGS_KEY_CLEAR => match cred::clear_api_key() {
+                            Ok(()) => {
+                                cancel_gemini(&mut s);
+                                s.gemini_budget.clear_history();
+                                refresh_settings_controls(&s);
+                                SetWindowTextW(
+                                    s.settings_status,
+                                    wide("Cleared stored API key from Credential Manager.")
+                                        .as_ptr(),
+                                );
+                            }
+                            Err(e) => {
+                                SetWindowTextW(s.settings_status, wide(&e).as_ptr());
+                            }
+                        },
                         SETTINGS_ALIAS_PICK => {
                             let raw_alias = read_control_text(s.settings_alias_edit);
                             match platform::choose_custom_executable(s.settings_win, &raw_alias) {
@@ -1657,6 +1929,9 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPAR
                                 (Ok(ptt), Ok(voice)) if ptt != voice => {
                                     s.settings.ptt_shortcut = ptt;
                                     s.settings.voice_shortcut = voice;
+                                    s.settings.gemini_model = gemini::normalize_model_name(
+                                        &read_control_text(s.settings_model_edit),
+                                    );
                                     s.settings.wake_enabled =
                                         SendMessageW(s.settings_wake_chk, BM_GETCHECK_U32, 0, 0)
                                             != 0;
@@ -1666,8 +1941,16 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPAR
                                     s.settings.tts_enabled =
                                         SendMessageW(s.settings_tts_chk, BM_GETCHECK_U32, 0, 0)
                                             != 0;
+                                    s.settings.cloud_disclosed =
+                                        SendMessageW(s.settings_cloud_chk, BM_GETCHECK_U32, 0, 0)
+                                            != 0;
+                                    if !s.settings.cloud_disclosed {
+                                        cancel_gemini(&mut s);
+                                        s.gemini_budget.clear_history();
+                                    }
                                     if s.settings.mic_muted {
                                         s.tts.stop_now();
+                                        cancel_gemini(&mut s);
                                         cancel_voice_command(&mut s);
                                     }
                                     s.hold.set_shortcut(ptt);
@@ -1901,9 +2184,12 @@ unsafe extern "system" fn pet_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                         } else if down
                             && !s.listening
                             && vk == VK_ESCAPE as u32
-                            && (s.voice_capture.is_some() || s.tts.state.is_speaking())
+                            && (s.voice_capture.is_some()
+                                || s.tts.state.is_speaking()
+                                || s.gemini_cancel.is_some())
                         {
                             s.tts.stop_now();
+                            cancel_gemini(&mut s);
                             cancel_voice_command(&mut s);
                             reply(&s, "Voice interrupted.");
                         }
@@ -1963,6 +2249,33 @@ unsafe extern "system" fn pet_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                     &s,
                     "Wake detector stopped because the microphone could not be opened.",
                 );
+                0
+            }
+            GEMINI_DONE => {
+                let job = Box::from_raw(l as *mut GeminiJob);
+                if (w as u64) == s.gemini_gen {
+                    s.gemini_cancel = None;
+                    match job.result {
+                        Ok(answer) => {
+                            s.gemini_budget.record_success(&job.query, &answer);
+                            let line = format!("Chat · {answer}");
+                            reply(&s, &line);
+                            if job.spoken {
+                                speak_if_enabled(&s, &answer);
+                            }
+                        }
+                        Err(err) => {
+                            if err != GeminiError::Cancelled {
+                                s.gemini_budget.record_failure(Instant::now(), &err);
+                                let msg = err.user_message();
+                                reply(&s, &msg);
+                                if job.spoken {
+                                    speak_if_enabled(&s, &msg);
+                                }
+                            }
+                        }
+                    }
+                }
                 0
             }
             TRANSCRIPT_DONE => {
@@ -2026,6 +2339,8 @@ unsafe extern "system" fn pet_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                 hotkey::uninstall_ll_hook();
                 s.hold.reset();
                 s.tts.stop_now();
+                cancel_gemini(&mut s);
+                s.gemini_budget.clear_history();
                 cancel_voice_command(&mut s);
                 s.wake.sync_state(false, true, false);
                 if let Some(rec) = s.recorder.take() {
