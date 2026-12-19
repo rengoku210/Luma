@@ -3,14 +3,23 @@ pub const PALETTE: [u32; 16] = [
     0xff00ff, 0x172333, 0x293b58, 0x405779, 0x6881a0, 0xf4cfaa, 0xdca280, 0xffdc82, 0xc58a48,
     0x8fe0c0, 0x4fa58e, 0x2d6d69, 0xe9f4dc, 0x53718a, 0xa5f3aa, 0xf5a390,
 ];
+#[cfg(test)]
 pub fn frame(blink: bool) -> [[u8; 48]; 48] {
+    frame_for(blink, false)
+}
+
+pub fn paint_rect(p: &mut [[u8; 48]; 48], x: usize, y: usize, w: usize, h: usize, c: u8) {
+    for row in p.iter_mut().skip(y).take(h) {
+        for pixel in row.iter_mut().skip(x).take(w) {
+            *pixel = c;
+        }
+    }
+}
+
+pub fn frame_for(blink: bool, listening: bool) -> [[u8; 48]; 48] {
     let mut p = [[0; 48]; 48];
     let mut rect = |x: usize, y: usize, w: usize, h: usize, c: u8| {
-        for row in p.iter_mut().skip(y).take(h) {
-            for pixel in row.iter_mut().skip(x).take(w) {
-                *pixel = c;
-            }
-        }
+        paint_rect(&mut p, x, y, w, h, c);
     };
     // Boots, work trousers, jacket and sleeves.
     rect(16, 39, 7, 6, 1);
@@ -66,7 +75,7 @@ pub fn frame(blink: bool) -> [[u8; 48]; 48] {
     rect(30, 8, 4, 2, 9);
     rect(35, 4, 4, 3, 14);
     rect(34, 7, 3, 3, 9);
-    if blink {
+    if blink && !listening {
         for row in p.iter_mut().skip(21).take(3) {
             for x in [19, 20, 29, 30] {
                 row[x] = 7;
@@ -75,6 +84,14 @@ pub fn frame(blink: bool) -> [[u8; 48]; 48] {
         for x in [18, 19, 20, 21, 28, 29, 30, 31] {
             p[23][x] = 1;
         }
+    }
+    if listening {
+        // Perk hairpin leaves and show a crisp listening indicator badge.
+        paint_rect(&mut p, 29, 5, 4, 3, 12);
+        paint_rect(&mut p, 35, 4, 4, 3, 12);
+        paint_rect(&mut p, 40, 4, 5, 5, 1);
+        paint_rect(&mut p, 41, 5, 3, 3, 14);
+        p[6][42] = 12;
     }
     p
 }
@@ -85,7 +102,9 @@ mod tests {
     fn original_frames_are_bounded_and_blink_only_changes_eyes() {
         let a = frame(false);
         let b = frame(true);
+        let c = frame_for(false, true);
         assert!(a.iter().flatten().all(|i| (*i as usize) < PALETTE.len()));
+        assert!(c.iter().flatten().all(|i| (*i as usize) < PALETTE.len()));
         for y in 0..48 {
             for x in 0..48 {
                 if a[y][x] != b[y][x] {
@@ -94,5 +113,6 @@ mod tests {
                 }
             }
         }
+        assert_ne!(a, c);
     }
 }
