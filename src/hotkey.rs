@@ -115,7 +115,7 @@ impl HoldTracker {
     }
 }
 
-fn mods_match(s: Shortcut, m: Modifiers) -> bool {
+pub(crate) fn mods_match(s: Shortcut, m: Modifiers) -> bool {
     m.ctrl == s.ctrl && m.alt == s.alt && m.shift == s.shift
 }
 
@@ -186,13 +186,24 @@ static mut HOOK_KEY_MSG: u32 = 0;
 static HOOK_LISTENING: AtomicBool = AtomicBool::new(false);
 static HOOK_VK: AtomicU32 = AtomicU32::new(0x20);
 static HOOK_MODS: AtomicU32 = AtomicU32::new(0b011);
+static VOICE_VK: AtomicU32 = AtomicU32::new(0x56);
+static VOICE_MODS: AtomicU32 = AtomicU32::new(0b011);
+
+fn encode_mods(s: Shortcut) -> u32 {
+    (u32::from(s.ctrl)) | (u32::from(s.alt) << 1) | (u32::from(s.shift) << 2)
+}
+
+pub fn sync_hook_shortcuts(ptt: Shortcut, voice: Shortcut, listening: bool) {
+    HOOK_VK.store(ptt.vk, Ordering::Relaxed);
+    HOOK_MODS.store(encode_mods(ptt), Ordering::Relaxed);
+    VOICE_VK.store(voice.vk, Ordering::Relaxed);
+    VOICE_MODS.store(encode_mods(voice), Ordering::Relaxed);
+    HOOK_LISTENING.store(listening, Ordering::Relaxed);
+}
 
 pub fn sync_hook_state(shortcut: Shortcut, listening: bool) {
-    let mods = (u32::from(shortcut.ctrl))
-        | (u32::from(shortcut.alt) << 1)
-        | (u32::from(shortcut.shift) << 2);
     HOOK_VK.store(shortcut.vk, Ordering::Relaxed);
-    HOOK_MODS.store(mods, Ordering::Relaxed);
+    HOOK_MODS.store(encode_mods(shortcut), Ordering::Relaxed);
     HOOK_LISTENING.store(listening, Ordering::Relaxed);
 }
 
@@ -247,13 +258,18 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
                         if down && (kb.vkCode == VK_ESCAPE as u32 || kb.vkCode == hk_vk) {
                             return 1;
                         }
-                    } else if down && kb.vkCode == hk_vk {
+                    } else if down {
                         let cur = async_modifiers();
                         let cur_bits = u32::from(cur.ctrl)
                             | (u32::from(cur.alt) << 1)
                             | (u32::from(cur.shift) << 2);
-                        if cur_bits == hk_mods {
+                        if kb.vkCode == hk_vk && cur_bits == hk_mods {
                             HOOK_LISTENING.store(true, Ordering::Relaxed);
+                            return 1;
+                        }
+                        if kb.vkCode == VOICE_VK.load(Ordering::Relaxed)
+                            && cur_bits == VOICE_MODS.load(Ordering::Relaxed)
+                        {
                             return 1;
                         }
                     }

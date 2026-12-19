@@ -1,4 +1,26 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CustomApp {
+    pub alias: String,
+    pub path: PathBuf,
+}
+
+pub fn normalize_alias(raw: &str) -> String {
+    raw.split_whitespace()
+        .map(|w| w.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_'))
+        .filter(|w| !w.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase()
+}
+
+pub fn is_valid_exe_path(path: &Path) -> bool {
+    path.is_absolute()
+        && path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Shortcut {
@@ -152,31 +174,74 @@ pub fn vk_name(vk: u32) -> String {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
     pub ptt_shortcut: Shortcut,
+    pub voice_shortcut: Shortcut,
     pub wake_enabled: bool,
     pub mic_muted: bool,
+    pub tts_enabled: bool,
     pub gemini_model: String,
     pub cloud_disclosed: bool,
     pub reduced_motion: bool,
     pub music_reactions: bool,
     pub privacy_mode: bool,
+    pub custom_apps: Vec<CustomApp>,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Self {
             ptt_shortcut: Shortcut::default(),
+            voice_shortcut: Shortcut {
+                ctrl: true,
+                alt: true,
+                shift: false,
+                vk: 0x56, // Ctrl+Alt+V
+            },
             wake_enabled: false,
             mic_muted: false,
+            tts_enabled: true,
             gemini_model: "models/gemini-live-1".into(),
             cloud_disclosed: false,
             reduced_motion: false,
             music_reactions: true,
             privacy_mode: false,
+            custom_apps: Vec::new(),
         }
     }
 }
 
 impl Settings {
+    pub fn upsert_custom_app(
+        &mut self,
+        raw_alias: &str,
+        path: PathBuf,
+    ) -> Result<String, &'static str> {
+        let alias = normalize_alias(raw_alias);
+        if alias.is_empty() {
+            return Err("Enter a short app name such as calculator or discord.");
+        }
+        if matches!(alias.as_str(), "notepad" | "brave" | "youtube" | "time") {
+            return Err("Built-in command names can use the tray executable picker.");
+        }
+        if !is_valid_exe_path(&path) || !path.is_file() {
+            return Err("Choose an existing .exe file.");
+        }
+        if let Some(existing) = self.custom_apps.iter_mut().find(|a| a.alias == alias) {
+            existing.path = path;
+        } else {
+            self.custom_apps.push(CustomApp {
+                alias: alias.clone(),
+                path,
+            });
+        }
+        Ok(alias)
+    }
+
+    pub fn remove_custom_app(&mut self, raw_alias: &str) -> bool {
+        let alias = normalize_alias(raw_alias);
+        let before = self.custom_apps.len();
+        self.custom_apps.retain(|a| a.alias != alias);
+        self.custom_apps.len() != before
+    }
     pub fn file_path() -> Option<PathBuf> {
         crate::platform::settings_dir().map(|d| d.join("settings.cfg"))
     }
@@ -215,13 +280,33 @@ impl Settings {
                         s.ptt_shortcut = sc;
                     }
                 }
+                "voice_shortcut" => {
+                    if let Ok(sc) = Shortcut::parse(v)
+                        && sc.validate_policy().is_ok()
+                    {
+                        s.voice_shortcut = sc;
+                    }
+                }
                 "wake_enabled" => s.wake_enabled = v == "true",
                 "mic_muted" => s.mic_muted = v == "true",
+                "tts_enabled" => s.tts_enabled = v == "true",
                 "gemini_model" if !v.is_empty() => s.gemini_model = v.into(),
                 "cloud_disclosed" => s.cloud_disclosed = v == "true",
                 "reduced_motion" => s.reduced_motion = v == "true",
                 "music_reactions" => s.music_reactions = v == "true",
                 "privacy_mode" => s.privacy_mode = v == "true",
+                "custom_app" => {
+                    if let Some((raw_alias, raw_path)) = v.split_once('|') {
+                        let alias = normalize_alias(raw_alias);
+                        let path = PathBuf::from(raw_path.trim());
+                        if !alias.is_empty()
+                            && is_valid_exe_path(&path)
+                            && !s.custom_apps.iter().any(|a| a.alias == alias)
+                        {
+                            s.custom_apps.push(CustomApp { alias, path });
+                        }
+                    }
+                }
                 _ => {}
             }
         }
@@ -229,17 +314,24 @@ impl Settings {
     }
 
     pub fn serialize(&self) -> String {
-        format!(
-            "ptt_shortcut = {}\nwake_enabled = {}\nmic_muted = {}\ngemini_model = {}\ncloud_disclosed = {}\nreduced_motion = {}\nmusic_reactions = {}\nprivacy_mode = {}\n",
+        let mut out = format!(
+            "ptt_shortcut = {}\nvoice_shortcut = {}\nwake_enabled = {}\nmic_muted = {}\ntts_enabled = {}\ngemini_model = {}\ncloud_disclosed = {}\nreduced_motion = {}\nmusic_reactions = {}\nprivacy_mode = {}\n",
             self.ptt_shortcut.format(),
+            self.voice_shortcut.format(),
             self.wake_enabled,
             self.mic_muted,
+            self.tts_enabled,
             self.gemini_model,
             self.cloud_disclosed,
             self.reduced_motion,
             self.music_reactions,
             self.privacy_mode
-        )
+        );
+        for app in &self.custom_apps {
+            let safe_path = app.path.to_string_lossy().replace(['\r', '\n', '|'], "");
+            out.push_str(&format!("custom_app = {}|{}\n", app.alias, safe_path));
+        }
+        out
     }
 }
 
@@ -274,8 +366,14 @@ mod tests {
     fn settings_roundtrip() {
         let s = Settings {
             ptt_shortcut: Shortcut::parse("Ctrl+Shift+Space").unwrap(),
+            voice_shortcut: Shortcut::parse("Ctrl+Alt+V").unwrap(),
             wake_enabled: true,
+            tts_enabled: false,
             reduced_motion: true,
+            custom_apps: vec![CustomApp {
+                alias: "code".into(),
+                path: PathBuf::from(r"C:\Program Files\Code\Code.exe"),
+            }],
             ..Default::default()
         };
         let parsed = Settings::parse_str(&s.serialize());

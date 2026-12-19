@@ -2,12 +2,14 @@ use crate::{
     audio::{self, Recorder},
     hotkey::{self, HoldAction, HoldTracker},
     insertion::{self, InsertionPlan, PreviewReason, TargetSnapshot},
-    intent::{self, App},
+    intent::{self, App, Intent, VoiceInput},
     platform::{self, Windows, wide},
     request::{Request, Status},
     settings::{Settings, Shortcut},
     speech::{self, SpeechCapabilities},
     sprite,
+    tts::TtsHandle,
+    wake::{self, MicStatus, VoiceCapture, WakeHandle},
 };
 use std::{
     cell::{RefCell, RefMut},
@@ -28,6 +30,10 @@ const TRAY: u32 = WM_APP + 1;
 const REVEAL: u32 = WM_APP + 2;
 const HOTKEY_MSG: u32 = WM_APP + 3;
 const TRANSCRIPT_DONE: u32 = WM_APP + 4;
+const WAKE_DETECTED: u32 = WM_APP + 5;
+const VOICE_DONE: u32 = WM_APP + 6;
+const TTS_DONE: u32 = WM_APP + 7;
+const WAKE_ERROR: u32 = WM_APP + 8;
 const BLINK: usize = 1;
 const VERIFY: usize = 2;
 const STUCK_KEY: usize = 3;
@@ -37,15 +43,37 @@ const NOTEPAD: usize = 12;
 const BRAVE: usize = 13;
 const QUIT: usize = 14;
 const SETTINGS_MENU: usize = 15;
+const VOICE_CMD: usize = 16;
+const TOGGLE_WAKE: usize = 17;
+const TOGGLE_MUTE: usize = 18;
 const SEND: usize = 20;
 const CANCEL: usize = 21;
+const CMD_VOICE: usize = 22;
 const PREVIEW_COPY: usize = 40;
 const PREVIEW_INSERT: usize = 41;
 const PREVIEW_DISCARD: usize = 42;
 const SETTINGS_SAVE: usize = 50;
 const SETTINGS_CANCEL: usize = 51;
+const SETTINGS_WAKE_CHK: usize = 52;
+const SETTINGS_MUTE_CHK: usize = 53;
+const SETTINGS_TTS_CHK: usize = 54;
+const SETTINGS_VOICE_HK_EDIT: usize = 55;
+const SETTINGS_ALIAS_EDIT: usize = 56;
+const SETTINGS_ALIAS_PICK: usize = 57;
+const SETTINGS_ALIAS_REMOVE: usize = 58;
+const SETTINGS_ALIAS_LIST: usize = 59;
 const SCALE: i32 = 3;
 const SIZE: i32 = 48 * SCALE;
+
+const BS_AUTOCHECKBOX_U32: u32 = 0x0003;
+const BM_GETCHECK_U32: u32 = 0x00F0;
+const BM_SETCHECK_U32: u32 = 0x00F1;
+const LBS_NOTIFY_U32: u32 = 0x0001;
+const LB_ADDSTRING_U32: u32 = 0x0180;
+const LB_RESETCONTENT_U32: u32 = 0x0184;
+const LB_GETCURSEL_U32: u32 = 0x0188;
+const LB_GETTEXT_U32: u32 = 0x0189;
+const LB_GETTEXTLEN_U32: u32 = 0x018A;
 
 struct TranscriptJob {
     target: TargetSnapshot,
@@ -57,12 +85,20 @@ struct State {
     command: HWND,
     edit: HWND,
     response: HWND,
+    cmd_voice_btn: HWND,
     preview: HWND,
     preview_reason: HWND,
     preview_edit: HWND,
     preview_insert_btn: HWND,
     settings_win: HWND,
     settings_shortcut_edit: HWND,
+    settings_voice_edit: HWND,
+    settings_wake_chk: HWND,
+    settings_mute_chk: HWND,
+    settings_tts_chk: HWND,
+    settings_alias_edit: HWND,
+    settings_alias_list: HWND,
+    settings_mic_status: HWND,
     settings_status: HWND,
     blink: bool,
     listening: bool,
@@ -70,6 +106,7 @@ struct State {
     locked: bool,
     dragging: Option<POINT>,
     request: Option<Request>,
+    speak_pending_request: bool,
     started: Instant,
     next_id: u64,
     taskbar_message: u32,
@@ -79,21 +116,35 @@ struct State {
     captured_target: Option<TargetSnapshot>,
     pending_transcript: Option<TargetSnapshot>,
     speech_caps: SpeechCapabilities,
+    tts: TtsHandle,
+    wake: WakeHandle,
+    voice_capture: Option<VoiceCapture>,
+    voice_gen: u64,
 }
 impl State {
     fn new(settings: Settings, speech_caps: SpeechCapabilities) -> Self {
         let hold = HoldTracker::new(settings.ptt_shortcut);
+        let tts = TtsHandle::spawn(0, 0);
+        let wake = WakeHandle::spawn(0, 0, 0, tts.state.clone());
         Self {
             pet: null_mut(),
             command: null_mut(),
             edit: null_mut(),
             response: null_mut(),
+            cmd_voice_btn: null_mut(),
             preview: null_mut(),
             preview_reason: null_mut(),
             preview_edit: null_mut(),
             preview_insert_btn: null_mut(),
             settings_win: null_mut(),
             settings_shortcut_edit: null_mut(),
+            settings_voice_edit: null_mut(),
+            settings_wake_chk: null_mut(),
+            settings_mute_chk: null_mut(),
+            settings_tts_chk: null_mut(),
+            settings_alias_edit: null_mut(),
+            settings_alias_list: null_mut(),
+            settings_mic_status: null_mut(),
             settings_status: null_mut(),
             blink: false,
             listening: false,
@@ -101,6 +152,7 @@ impl State {
             locked: false,
             dragging: None,
             request: None,
+            speak_pending_request: false,
             started: Instant::now(),
             next_id: 1,
             taskbar_message: 0,
@@ -110,6 +162,10 @@ impl State {
             captured_target: None,
             pending_transcript: None,
             speech_caps,
+            tts,
+            wake,
+            voice_capture: None,
+            voice_gen: 0,
         }
     }
 }
@@ -301,6 +357,19 @@ unsafe fn run_windows() -> Result<(), String> {
             },
             CANCEL,
         );
+        state.cmd_voice_btn = child(
+            state.command,
+            "BUTTON",
+            "Voice",
+            WS_TABSTOP,
+            ChildRect {
+                x: 216,
+                y: 83,
+                w: 90,
+                h: 30,
+            },
+            CMD_VOICE,
+        );
         state.response = child(
             state.command,
             "STATIC",
@@ -314,7 +383,14 @@ unsafe fn run_windows() -> Result<(), String> {
             },
             0,
         );
-        for hwnd in [label, state.edit, send, cancel, state.response] {
+        for hwnd in [
+            label,
+            state.edit,
+            send,
+            cancel,
+            state.cmd_voice_btn,
+            state.response,
+        ] {
             SendMessageW(
                 hwnd,
                 WM_SETFONT,
@@ -322,6 +398,13 @@ unsafe fn run_windows() -> Result<(), String> {
                 1,
             );
         }
+        state.tts = TtsHandle::spawn(state.pet as isize, TTS_DONE);
+        state.wake = WakeHandle::spawn(
+            state.pet as isize,
+            WAKE_DETECTED,
+            WAKE_ERROR,
+            state.tts.state.clone(),
+        );
         create_preview_window(instance, pointer, &mut state)?;
         create_settings_window(instance, pointer, &mut state)?;
         state.taskbar_message = RegisterWindowMessageW(wide("TaskbarCreated").as_ptr());
@@ -329,6 +412,7 @@ unsafe fn run_windows() -> Result<(), String> {
         WTSRegisterSessionNotification(state.pet, NOTIFY_FOR_THIS_SESSION);
         let _ =
             hotkey::install_ll_hook(state.pet as isize, HOTKEY_MSG, state.settings.ptt_shortcut);
+        sync_audio_and_ui(&state);
         ShowWindow(state.pet, SW_SHOWNOACTIVATE);
         SetTimer(state.pet, BLINK, 4600, None);
         let command = state.command;
@@ -524,8 +608,8 @@ unsafe fn create_settings_window(
             WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
-            500,
-            235,
+            520,
+            455,
             null_mut(),
             null_mut(),
             instance,
@@ -541,21 +625,34 @@ unsafe fn create_settings_window(
             0,
             ChildRect {
                 x: 16,
-                y: 14,
-                w: 454,
-                h: 22,
+                y: 12,
+                w: 472,
+                h: 20,
+            },
+            0,
+        );
+        state.settings_mic_status = child(
+            state.settings_win,
+            "STATIC",
+            "",
+            0,
+            ChildRect {
+                x: 16,
+                y: 34,
+                w: 472,
+                h: 20,
             },
             0,
         );
         let hk_lbl = child(
             state.settings_win,
             "STATIC",
-            "Push-to-talk shortcut (hold to dictate, Esc discards):",
+            "Push-to-talk dictation shortcut (hold, Esc discards):",
             0,
             ChildRect {
                 x: 16,
-                y: 44,
-                w: 454,
+                y: 60,
+                w: 270,
                 h: 20,
             },
             0,
@@ -567,11 +664,141 @@ unsafe fn create_settings_window(
             WS_BORDER | ES_AUTOHSCROLL as u32 | WS_TABSTOP,
             ChildRect {
                 x: 16,
-                y: 68,
-                w: 454,
-                h: 28,
+                y: 82,
+                w: 226,
+                h: 26,
             },
             32,
+        );
+        let voice_lbl = child(
+            state.settings_win,
+            "STATIC",
+            "Voice command trigger shortcut:",
+            0,
+            ChildRect {
+                x: 262,
+                y: 60,
+                w: 226,
+                h: 20,
+            },
+            0,
+        );
+        state.settings_voice_edit = child(
+            state.settings_win,
+            "EDIT",
+            &state.settings.voice_shortcut.format(),
+            WS_BORDER | ES_AUTOHSCROLL as u32 | WS_TABSTOP,
+            ChildRect {
+                x: 262,
+                y: 82,
+                w: 226,
+                h: 26,
+            },
+            SETTINGS_VOICE_HK_EDIT,
+        );
+        state.settings_wake_chk = child(
+            state.settings_win,
+            "BUTTON",
+            "Enable \"Hey Futaba\" wake phrase (opt-in, local RAM buffer only)",
+            BS_AUTOCHECKBOX_U32 | WS_TABSTOP,
+            ChildRect {
+                x: 16,
+                y: 118,
+                w: 472,
+                h: 22,
+            },
+            SETTINGS_WAKE_CHK,
+        );
+        state.settings_mute_chk = child(
+            state.settings_win,
+            "BUTTON",
+            "Hard mute microphone (disables wake and voice capture)",
+            BS_AUTOCHECKBOX_U32 | WS_TABSTOP,
+            ChildRect {
+                x: 16,
+                y: 144,
+                w: 472,
+                h: 22,
+            },
+            SETTINGS_MUTE_CHK,
+        );
+        state.settings_tts_chk = child(
+            state.settings_win,
+            "BUTTON",
+            "Speak local voice replies aloud (Windows TTS)",
+            BS_AUTOCHECKBOX_U32 | WS_TABSTOP,
+            ChildRect {
+                x: 16,
+                y: 170,
+                w: 472,
+                h: 22,
+            },
+            SETTINGS_TTS_CHK,
+        );
+        let alias_lbl = child(
+            state.settings_win,
+            "STATIC",
+            "Custom app aliases (alias name, then Pick .exe…):",
+            0,
+            ChildRect {
+                x: 16,
+                y: 202,
+                w: 472,
+                h: 20,
+            },
+            0,
+        );
+        state.settings_alias_edit = child(
+            state.settings_win,
+            "EDIT",
+            "",
+            WS_BORDER | ES_AUTOHSCROLL as u32 | WS_TABSTOP,
+            ChildRect {
+                x: 16,
+                y: 224,
+                w: 226,
+                h: 26,
+            },
+            SETTINGS_ALIAS_EDIT,
+        );
+        let pick_btn = child(
+            state.settings_win,
+            "BUTTON",
+            "Pick .exe…",
+            WS_TABSTOP,
+            ChildRect {
+                x: 252,
+                y: 224,
+                w: 110,
+                h: 26,
+            },
+            SETTINGS_ALIAS_PICK,
+        );
+        let rem_btn = child(
+            state.settings_win,
+            "BUTTON",
+            "Remove",
+            WS_TABSTOP,
+            ChildRect {
+                x: 372,
+                y: 224,
+                w: 116,
+                h: 26,
+            },
+            SETTINGS_ALIAS_REMOVE,
+        );
+        state.settings_alias_list = child(
+            state.settings_win,
+            "LISTBOX",
+            "",
+            WS_BORDER | WS_VSCROLL | LBS_NOTIFY_U32 | WS_TABSTOP,
+            ChildRect {
+                x: 16,
+                y: 258,
+                w: 472,
+                h: 74,
+            },
+            SETTINGS_ALIAS_LIST,
         );
         let save_btn = child(
             state.settings_win,
@@ -580,7 +807,7 @@ unsafe fn create_settings_window(
             WS_TABSTOP | BS_DEFPUSHBUTTON as u32,
             ChildRect {
                 x: 16,
-                y: 108,
+                y: 342,
                 w: 96,
                 h: 30,
             },
@@ -593,7 +820,7 @@ unsafe fn create_settings_window(
             WS_TABSTOP,
             ChildRect {
                 x: 122,
-                y: 108,
+                y: 342,
                 w: 96,
                 h: 30,
             },
@@ -606,16 +833,27 @@ unsafe fn create_settings_window(
             0,
             ChildRect {
                 x: 16,
-                y: 150,
-                w: 454,
-                h: 34,
+                y: 380,
+                w: 472,
+                h: 30,
             },
             0,
         );
         for hwnd in [
             speech_lbl,
+            state.settings_mic_status,
             hk_lbl,
             state.settings_shortcut_edit,
+            voice_lbl,
+            state.settings_voice_edit,
+            state.settings_wake_chk,
+            state.settings_mute_chk,
+            state.settings_tts_chk,
+            alias_lbl,
+            state.settings_alias_edit,
+            pick_btn,
+            rem_btn,
+            state.settings_alias_list,
             save_btn,
             close_btn,
             state.settings_status,
@@ -627,6 +865,7 @@ unsafe fn create_settings_window(
                 1,
             );
         }
+        refresh_settings_controls(state);
         Ok(())
     }
 }
@@ -712,9 +951,124 @@ unsafe fn reply(s: &State, text: &str) {
         SetWindowTextW(s.response, wide(text).as_ptr());
     }
 }
+unsafe fn current_mic_status(s: &State) -> MicStatus {
+    if s.settings.mic_muted {
+        MicStatus::Muted
+    } else if s.listening {
+        MicStatus::Dictating
+    } else if s.voice_capture.is_some() {
+        MicStatus::VoiceCommand
+    } else if s.settings.wake_enabled {
+        MicStatus::WakeListening
+    } else {
+        MicStatus::Off
+    }
+}
+
+unsafe fn sync_audio_and_ui(s: &State) {
+    unsafe {
+        let busy = s.listening || s.voice_capture.is_some();
+        s.wake
+            .sync_state(s.settings.wake_enabled, s.settings.mic_muted, busy);
+        hotkey::sync_hook_shortcuts(
+            s.settings.ptt_shortcut,
+            s.settings.voice_shortcut,
+            s.listening,
+        );
+        let status = current_mic_status(s);
+        let tip = match status {
+            MicStatus::Dictating => "Luma · listening… (Esc to discard)".to_string(),
+            MicStatus::VoiceCommand => "Luma · listening for voice command…".to_string(),
+            MicStatus::Muted => "Luma · microphone muted".to_string(),
+            MicStatus::WakeListening => "Luma · Hey Futaba wake active".to_string(),
+            MicStatus::Off => "Luma · right-click for commands".to_string(),
+        };
+        if !s.pet.is_null() {
+            tray(s.pet, NIM_MODIFY, &tip);
+            InvalidateRect(s.pet, null(), 0);
+        }
+        if !s.settings_mic_status.is_null() {
+            SetWindowTextW(
+                s.settings_mic_status,
+                wide(&format!("Mic status: {}", status.label())).as_ptr(),
+            );
+        }
+    }
+}
+
+unsafe fn refresh_settings_controls(s: &State) {
+    unsafe {
+        SetWindowTextW(
+            s.settings_shortcut_edit,
+            wide(&s.settings.ptt_shortcut.format()).as_ptr(),
+        );
+        SetWindowTextW(
+            s.settings_voice_edit,
+            wide(&s.settings.voice_shortcut.format()).as_ptr(),
+        );
+        SendMessageW(
+            s.settings_wake_chk,
+            BM_SETCHECK_U32,
+            usize::from(s.settings.wake_enabled),
+            0,
+        );
+        SendMessageW(
+            s.settings_mute_chk,
+            BM_SETCHECK_U32,
+            usize::from(s.settings.mic_muted),
+            0,
+        );
+        SendMessageW(
+            s.settings_tts_chk,
+            BM_SETCHECK_U32,
+            usize::from(s.settings.tts_enabled),
+            0,
+        );
+        SendMessageW(s.settings_alias_list, LB_RESETCONTENT_U32, 0, 0);
+        for app in &s.settings.custom_apps {
+            let line = wide(&format!("{} -> {}", app.alias, app.path.display()));
+            SendMessageW(
+                s.settings_alias_list,
+                LB_ADDSTRING_U32,
+                0,
+                line.as_ptr() as isize,
+            );
+        }
+    }
+}
+
+unsafe fn reveal_no_activate(s: &mut State) {
+    unsafe {
+        s.hidden = false;
+        ShowWindow(s.pet, SW_SHOWNOACTIVATE);
+        SetWindowPos(
+            s.pet,
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+        if !s.locked {
+            SetTimer(s.pet, BLINK, 4600, None);
+        }
+    }
+}
+
+unsafe fn speak_if_enabled(s: &State, text: &str) {
+    unsafe {
+        if s.settings.tts_enabled {
+            s.tts.speak(text);
+            InvalidateRect(s.pet, null(), 0);
+        }
+    }
+}
+
 unsafe fn cancel(s: &mut State) {
     unsafe {
         KillTimer(s.pet, VERIFY);
+        s.speak_pending_request = false;
         if let Some(r) = &mut s.request {
             r.cancel();
         }
@@ -723,41 +1077,188 @@ unsafe fn cancel(s: &mut State) {
         }
     }
 }
+
+unsafe fn execute_parsed_intent(s: &mut State, intent: Intent, spoken: bool) {
+    unsafe {
+        let mut request = Request::new(s.next_id, intent);
+        s.next_id += 1;
+        request.start(&mut Windows);
+        s.started = Instant::now();
+        let line = format!("#{} · {}", request.id, request.reply);
+        reply(s, &line);
+        if request.status == Status::Dispatched {
+            s.speak_pending_request = spoken;
+            SetTimer(s.pet, VERIFY, 250, None);
+        } else if spoken {
+            s.speak_pending_request = false;
+            speak_if_enabled(s, &request.reply);
+        }
+        s.request = Some(request);
+    }
+}
+
 unsafe fn submit(s: &mut State) {
     unsafe {
+        s.tts.stop_now();
         cancel(s);
-        let mut text = [0u16; 513];
-        let count = GetWindowTextW(s.edit, text.as_mut_ptr(), text.len() as i32);
-        match intent::parse(&String::from_utf16_lossy(&text[..count as usize])) {
-            Ok(intent) => {
-                let mut request = Request::new(s.next_id, intent);
-                s.next_id += 1;
-                request.start(&mut Windows);
-                s.started = Instant::now();
-                reply(s, &format!("#{} · {}", request.id, request.reply));
-                if request.status == Status::Dispatched {
-                    SetTimer(s.pet, VERIFY, 250, None);
-                }
-                s.request = Some(request);
-            }
-            Err(error) => reply(s, error),
+        let raw = read_control_text(s.edit);
+        match intent::parse_with_custom(&raw, &s.settings.custom_apps) {
+            Ok(intent) => execute_parsed_intent(s, intent, false),
+            Err(error) => reply(s, &error),
         }
     }
 }
+
+unsafe fn cancel_voice_command(s: &mut State) {
+    unsafe {
+        s.voice_gen += 1;
+        if let Some(vc) = s.voice_capture.take() {
+            vc.cancel();
+        }
+        sync_audio_and_ui(s);
+    }
+}
+
+unsafe fn handle_voice_transcript(s: &mut State, raw_text: &str) {
+    unsafe {
+        let cleaned = wake::strip_wake_prefix(raw_text);
+        match intent::parse_voice(&cleaned, &s.settings.custom_apps) {
+            Ok(VoiceInput::StopSpeaking) => {
+                s.tts.stop_now();
+                reply(s, "Stopped speaking.");
+            }
+            Ok(VoiceInput::MuteMic) => {
+                s.tts.stop_now();
+                s.settings.mic_muted = true;
+                let _ = s.settings.save();
+                sync_audio_and_ui(s);
+                refresh_settings_controls(s);
+                reply(s, "Microphone muted (hard mute).");
+            }
+            Ok(VoiceInput::Intent(intent)) => {
+                execute_parsed_intent(s, intent, true);
+            }
+            Ok(VoiceInput::Conversation(q)) => {
+                let msg = format!(
+                    "Heard \"{q}\". Cloud AI isn't enabled here; try Time, Open Notepad, Open Brave, or a Settings app alias."
+                );
+                reply(s, &msg);
+                speak_if_enabled(s, &msg);
+            }
+            Err(err) => {
+                reply(s, &err);
+                speak_if_enabled(s, &err);
+            }
+        }
+    }
+}
+
+unsafe fn start_voice_command(s: &mut State) {
+    unsafe {
+        s.tts.stop_now();
+        if s.listening {
+            return;
+        }
+        if s.settings.mic_muted {
+            reply(
+                s,
+                "Microphone is muted (hard mute). Unmute in Settings or tray before using voice.",
+            );
+            open_command(s);
+            return;
+        }
+        if s.voice_capture.is_some() {
+            cancel_voice_command(s);
+            reply(s, "Voice command cancelled.");
+            return;
+        }
+        reveal_no_activate(s);
+        s.voice_gen += 1;
+        let my_gen = s.voice_gen;
+        s.wake
+            .sync_state(s.settings.wake_enabled, s.settings.mic_muted, true);
+        let pet_addr = s.pet as usize;
+        match VoiceCapture::start(4500, move |audio_res| {
+            let result = match audio_res {
+                Ok(mut pcm) => {
+                    let tx = speech::transcribe_pcm(&pcm);
+                    audio::wipe_pcm(&mut pcm);
+                    tx
+                }
+                Err(err) => Err(err.message().to_string()),
+            };
+            let boxed = Box::into_raw(Box::new(result));
+            PostMessageW(
+                pet_addr as HWND,
+                VOICE_DONE,
+                my_gen as usize,
+                boxed as isize,
+            );
+        }) {
+            Ok(vc) => {
+                s.voice_capture = Some(vc);
+                sync_audio_and_ui(s);
+                reply(s, "Listening for a voice command…");
+            }
+            Err(err) => {
+                sync_audio_and_ui(s);
+                reply(s, err.message());
+                open_command(s);
+            }
+        }
+    }
+}
+
 unsafe fn menu(hwnd: HWND) {
     unsafe {
-        let hidden = state(hwnd).is_some_and(|s| s.hidden);
+        let (hidden, wake_enabled, mic_muted) = state(hwnd).map_or((false, false, false), |s| {
+            (s.hidden, s.settings.wake_enabled, s.settings.mic_muted)
+        });
         let menu = CreatePopupMenu();
-        for (id, label) in [
-            (COMMAND, "Type a command…"),
-            (HIDE, if hidden { "Show Luma" } else { "Hide Luma" }),
-            (SETTINGS_MENU, "Settings…"),
-            (NOTEPAD, "Choose Notepad executable…"),
-            (BRAVE, "Choose Brave executable…"),
-            (QUIT, "Quit Luma"),
-        ] {
-            AppendMenuW(menu, MF_STRING, id, wide(label).as_ptr());
-        }
+        AppendMenuW(menu, MF_STRING, COMMAND, wide("Type a command…").as_ptr());
+        AppendMenuW(
+            menu,
+            MF_STRING,
+            VOICE_CMD,
+            wide("Voice command (keyboard fallback)").as_ptr(),
+        );
+        AppendMenuW(
+            menu,
+            MF_STRING
+                | if wake_enabled {
+                    MF_CHECKED
+                } else {
+                    MF_UNCHECKED
+                },
+            TOGGLE_WAKE,
+            wide("Wake phrase (\"Hey Futaba\")").as_ptr(),
+        );
+        AppendMenuW(
+            menu,
+            MF_STRING | if mic_muted { MF_CHECKED } else { MF_UNCHECKED },
+            TOGGLE_MUTE,
+            wide("Hard mute microphone").as_ptr(),
+        );
+        AppendMenuW(
+            menu,
+            MF_STRING,
+            HIDE,
+            wide(if hidden { "Show Luma" } else { "Hide Luma" }).as_ptr(),
+        );
+        AppendMenuW(menu, MF_STRING, SETTINGS_MENU, wide("Settings…").as_ptr());
+        AppendMenuW(
+            menu,
+            MF_STRING,
+            NOTEPAD,
+            wide("Choose Notepad executable…").as_ptr(),
+        );
+        AppendMenuW(
+            menu,
+            MF_STRING,
+            BRAVE,
+            wide("Choose Brave executable…").as_ptr(),
+        );
+        AppendMenuW(menu, MF_STRING, QUIT, wide("Quit Luma").as_ptr());
         let mut point: POINT = std::mem::zeroed();
         GetCursorPos(&mut point);
         SetForegroundWindow(hwnd);
@@ -777,11 +1278,34 @@ unsafe fn menu(hwnd: HWND) {
         };
         match chosen as usize {
             COMMAND => open_command(&s),
+            VOICE_CMD => start_voice_command(&mut s),
+            TOGGLE_WAKE => {
+                s.settings.wake_enabled = !s.settings.wake_enabled;
+                if let Err(e) = s.settings.save() {
+                    platform::error_box(&e);
+                }
+                sync_audio_and_ui(&s);
+                refresh_settings_controls(&s);
+            }
+            TOGGLE_MUTE => {
+                s.settings.mic_muted = !s.settings.mic_muted;
+                if s.settings.mic_muted {
+                    s.tts.stop_now();
+                    cancel_voice_command(&mut s);
+                    if s.listening {
+                        s.hold.reset();
+                        discard_dictation(&mut s);
+                    }
+                }
+                if let Err(e) = s.settings.save() {
+                    platform::error_box(&e);
+                }
+                sync_audio_and_ui(&s);
+                refresh_settings_controls(&s);
+            }
             SETTINGS_MENU => {
-                SetWindowTextW(
-                    s.settings_shortcut_edit,
-                    wide(&s.settings.ptt_shortcut.format()).as_ptr(),
-                );
+                refresh_settings_controls(&s);
+                sync_audio_and_ui(&s);
                 open_window_focus(s.settings_win, s.settings_shortcut_edit);
             }
             HIDE => {
@@ -844,7 +1368,12 @@ unsafe extern "system" fn command_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARA
                 if let Some(mut s) = state(hwnd) {
                     match w & 0xffff {
                         SEND => submit(&mut s),
-                        CANCEL => cancel(&mut s),
+                        CANCEL => {
+                            s.tts.stop_now();
+                            cancel_voice_command(&mut s);
+                            cancel(&mut s);
+                        }
+                        CMD_VOICE => start_voice_command(&mut s),
                         _ => {}
                     }
                 }
@@ -878,21 +1407,27 @@ unsafe fn hide_preview(s: &mut State) {
 }
 unsafe fn start_dictation(s: &mut State) {
     unsafe {
+        s.tts.stop_now();
+        cancel_voice_command(s);
+        if s.settings.mic_muted {
+            s.hold.reset();
+            reply(s, "Microphone is muted (hard mute). Unmute to dictate.");
+            open_command(s);
+            return;
+        }
         let target = insertion::capture_target();
         match Recorder::start() {
             Ok(rec) => {
                 s.listening = true;
                 s.recorder = Some(rec);
                 s.captured_target = Some(target);
-                hotkey::sync_hook_state(s.settings.ptt_shortcut, true);
-                tray(s.pet, NIM_MODIFY, "Luma · listening… (Esc to discard)");
-                InvalidateRect(s.pet, null(), 0);
+                sync_audio_and_ui(s);
                 SetTimer(s.pet, STUCK_KEY, 250, None);
             }
             Err(err) => {
                 s.hold.reset();
                 s.listening = false;
-                hotkey::sync_hook_state(s.settings.ptt_shortcut, false);
+                sync_audio_and_ui(s);
                 reply(s, err.message());
                 open_command(s);
             }
@@ -907,19 +1442,15 @@ unsafe fn discard_dictation(s: &mut State) {
         }
         s.captured_target = None;
         s.listening = false;
-        hotkey::sync_hook_state(s.settings.ptt_shortcut, false);
-        tray(s.pet, NIM_MODIFY, "Luma · right-click for commands");
+        sync_audio_and_ui(s);
         reply(s, "Dictation discarded.");
-        InvalidateRect(s.pet, null(), 0);
     }
 }
 unsafe fn finalize_dictation(s: &mut State, timed_out: bool) {
     unsafe {
         KillTimer(s.pet, STUCK_KEY);
         s.listening = false;
-        hotkey::sync_hook_state(s.settings.ptt_shortcut, false);
-        tray(s.pet, NIM_MODIFY, "Luma · right-click for commands");
-        InvalidateRect(s.pet, null(), 0);
+        sync_audio_and_ui(s);
         let Some(rec) = s.recorder.take() else {
             s.captured_target = None;
             return;
@@ -1022,24 +1553,131 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPAR
             WM_COMMAND => {
                 if let Some(mut s) = state(hwnd) {
                     match w & 0xffff {
-                        SETTINGS_SAVE => {
-                            let raw = read_control_text(s.settings_shortcut_edit);
-                            match Shortcut::parse(&raw).and_then(|sc| {
-                                hotkey::probe_system_hotkey_conflict(sc).map(|()| sc)
-                            }) {
-                                Ok(sc) => {
-                                    s.settings.ptt_shortcut = sc;
-                                    s.hold.set_shortcut(sc);
-                                    hotkey::sync_hook_state(sc, s.listening);
-                                    match s.settings.save() {
-                                        Ok(()) => {
+                        SETTINGS_WAKE_CHK | SETTINGS_MUTE_CHK | SETTINGS_TTS_CHK => {
+                            s.settings.wake_enabled =
+                                SendMessageW(s.settings_wake_chk, BM_GETCHECK_U32, 0, 0) != 0;
+                            s.settings.mic_muted =
+                                SendMessageW(s.settings_mute_chk, BM_GETCHECK_U32, 0, 0) != 0;
+                            s.settings.tts_enabled =
+                                SendMessageW(s.settings_tts_chk, BM_GETCHECK_U32, 0, 0) != 0;
+                            if s.settings.mic_muted {
+                                s.tts.stop_now();
+                                cancel_voice_command(&mut s);
+                            }
+                            if !s.settings.tts_enabled {
+                                s.tts.stop_now();
+                            }
+                            let _ = s.settings.save();
+                            sync_audio_and_ui(&s);
+                        }
+                        SETTINGS_ALIAS_PICK => {
+                            let raw_alias = read_control_text(s.settings_alias_edit);
+                            match platform::choose_custom_executable(s.settings_win, &raw_alias) {
+                                Ok(Some(path)) => {
+                                    let alias_input = if raw_alias.trim().is_empty() {
+                                        path.file_stem()
+                                            .and_then(|st| st.to_str())
+                                            .unwrap_or("")
+                                            .to_string()
+                                    } else {
+                                        raw_alias
+                                    };
+                                    match s.settings.upsert_custom_app(&alias_input, path) {
+                                        Ok(alias) => {
+                                            let _ = s.settings.save();
                                             SetWindowTextW(
-                                                s.settings_shortcut_edit,
-                                                wide(&sc.format()).as_ptr(),
+                                                s.settings_alias_edit,
+                                                wide("").as_ptr(),
                                             );
+                                            refresh_settings_controls(&s);
                                             SetWindowTextW(
                                                 s.settings_status,
-                                                wide(&format!("Saved shortcut: {}", sc.format()))
+                                                wide(&format!("Saved alias: open {alias}"))
+                                                    .as_ptr(),
+                                            );
+                                        }
+                                        Err(e) => {
+                                            SetWindowTextW(s.settings_status, wide(e).as_ptr());
+                                        }
+                                    }
+                                }
+                                Ok(None) => {}
+                                Err(e) => {
+                                    SetWindowTextW(s.settings_status, wide(&e).as_ptr());
+                                }
+                            }
+                        }
+                        SETTINGS_ALIAS_REMOVE => {
+                            let sel =
+                                SendMessageW(s.settings_alias_list, LB_GETCURSEL_U32, 0, 0) as i32;
+                            let target_alias = if sel >= 0 {
+                                let len = SendMessageW(
+                                    s.settings_alias_list,
+                                    LB_GETTEXTLEN_U32,
+                                    sel as usize,
+                                    0,
+                                )
+                                .max(0) as usize;
+                                let mut buf = vec![0u16; len + 1];
+                                SendMessageW(
+                                    s.settings_alias_list,
+                                    LB_GETTEXT_U32,
+                                    sel as usize,
+                                    buf.as_mut_ptr() as isize,
+                                );
+                                let text = String::from_utf16_lossy(&buf[..len]);
+                                text.split(" -> ").next().unwrap_or("").to_string()
+                            } else {
+                                read_control_text(s.settings_alias_edit)
+                            };
+                            if s.settings.remove_custom_app(&target_alias) {
+                                let _ = s.settings.save();
+                                refresh_settings_controls(&s);
+                                SetWindowTextW(
+                                    s.settings_status,
+                                    wide("Removed custom app alias.").as_ptr(),
+                                );
+                            } else {
+                                SetWindowTextW(
+                                    s.settings_status,
+                                    wide("Select or type a custom alias to remove.").as_ptr(),
+                                );
+                            }
+                        }
+                        SETTINGS_SAVE => {
+                            let raw_ptt = read_control_text(s.settings_shortcut_edit);
+                            let raw_voice = read_control_text(s.settings_voice_edit);
+                            let ptt_res = Shortcut::parse(&raw_ptt).and_then(|sc| {
+                                hotkey::probe_system_hotkey_conflict(sc).map(|()| sc)
+                            });
+                            let voice_res = Shortcut::parse(&raw_voice).and_then(|sc| {
+                                hotkey::probe_system_hotkey_conflict(sc).map(|()| sc)
+                            });
+                            match (ptt_res, voice_res) {
+                                (Ok(ptt), Ok(voice)) if ptt != voice => {
+                                    s.settings.ptt_shortcut = ptt;
+                                    s.settings.voice_shortcut = voice;
+                                    s.settings.wake_enabled =
+                                        SendMessageW(s.settings_wake_chk, BM_GETCHECK_U32, 0, 0)
+                                            != 0;
+                                    s.settings.mic_muted =
+                                        SendMessageW(s.settings_mute_chk, BM_GETCHECK_U32, 0, 0)
+                                            != 0;
+                                    s.settings.tts_enabled =
+                                        SendMessageW(s.settings_tts_chk, BM_GETCHECK_U32, 0, 0)
+                                            != 0;
+                                    if s.settings.mic_muted {
+                                        s.tts.stop_now();
+                                        cancel_voice_command(&mut s);
+                                    }
+                                    s.hold.set_shortcut(ptt);
+                                    match s.settings.save() {
+                                        Ok(()) => {
+                                            refresh_settings_controls(&s);
+                                            sync_audio_and_ui(&s);
+                                            SetWindowTextW(
+                                                s.settings_status,
+                                                wide(&format!("Saved shortcut: {}", ptt.format()))
                                                     .as_ptr(),
                                             );
                                         }
@@ -1048,7 +1686,14 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPAR
                                         }
                                     }
                                 }
-                                Err(e) => {
+                                (Ok(_), Ok(_)) => {
+                                    SetWindowTextW(
+                                        s.settings_status,
+                                        wide("Dictation and voice command shortcuts must differ.")
+                                            .as_ptr(),
+                                    );
+                                }
+                                (Err(e), _) | (_, Err(e)) => {
                                     SetWindowTextW(s.settings_status, wide(&e).as_ptr());
                                 }
                             }
@@ -1076,10 +1721,18 @@ unsafe extern "system" fn pet_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
             return 1;
         }
         if msg == WM_PAINT {
-            let (blink, listening) = state(hwnd).map_or((false, false), |s| (s.blink, s.listening));
+            let (blink, listening, talking, muted) =
+                state(hwnd).map_or((false, false, false, false), |s| {
+                    (
+                        s.blink,
+                        s.listening || s.voice_capture.is_some(),
+                        s.tts.state.is_speaking(),
+                        s.settings.mic_muted,
+                    )
+                });
             let mut ps: PAINTSTRUCT = std::mem::zeroed();
             let dc = BeginPaint(hwnd, &mut ps);
-            let frame = sprite::frame_for(blink, listening);
+            let frame = sprite::frame_for_status(blink, listening, talking, muted);
             let mut pixels = [0u32; 48 * 48];
             for (y, row) in frame.iter().enumerate() {
                 for (x, pixel) in row.iter().enumerate() {
@@ -1208,7 +1861,14 @@ unsafe extern "system" fn pet_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                     && r.status != Status::Dispatched
                 {
                     KillTimer(hwnd, VERIFY);
-                    reply(&s, &format!("#{} · {}", r.id, r.reply));
+                    let req_id = r.id;
+                    let final_reply = r.reply.clone();
+                    let speak_now = s.speak_pending_request;
+                    s.speak_pending_request = false;
+                    reply(&s, &format!("#{req_id} · {final_reply}"));
+                    if speak_now {
+                        speak_if_enabled(&s, &final_reply);
+                    }
                 }
                 0
             }
@@ -1231,8 +1891,78 @@ unsafe extern "system" fn pet_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                     HoldAction::Discard => discard_dictation(&mut s),
                     HoldAction::Finalize => finalize_dictation(&mut s, false),
                     HoldAction::TimedOut => finalize_dictation(&mut s, true),
-                    HoldAction::None => {}
+                    HoldAction::None => {
+                        if down
+                            && !s.listening
+                            && vk == s.settings.voice_shortcut.vk
+                            && hotkey::mods_match(s.settings.voice_shortcut, mods)
+                        {
+                            start_voice_command(&mut s);
+                        } else if down
+                            && !s.listening
+                            && vk == VK_ESCAPE as u32
+                            && (s.voice_capture.is_some() || s.tts.state.is_speaking())
+                        {
+                            s.tts.stop_now();
+                            cancel_voice_command(&mut s);
+                            reply(&s, "Voice interrupted.");
+                        }
+                    }
                 }
+                0
+            }
+            WAKE_DETECTED => {
+                let trailing = Box::from_raw(l as *mut String);
+                if !s.listening
+                    && !s.settings.mic_muted
+                    && s.settings.wake_enabled
+                    && s.voice_capture.is_none()
+                    && !s.tts.state.is_speaking()
+                {
+                    s.tts.stop_now();
+                    reveal_no_activate(&mut s);
+                    if !trailing.trim().is_empty() {
+                        handle_voice_transcript(&mut s, &trailing);
+                    } else {
+                        start_voice_command(&mut s);
+                    }
+                }
+                0
+            }
+            VOICE_DONE => {
+                let result = Box::from_raw(l as *mut Result<String, String>);
+                if (w as u64) == s.voice_gen {
+                    s.voice_capture = None;
+                    sync_audio_and_ui(&s);
+                    match *result {
+                        Ok(text) => {
+                            if text.trim().is_empty() {
+                                reply(&s, "Didn't hear a voice command.");
+                            } else {
+                                handle_voice_transcript(&mut s, &text);
+                            }
+                        }
+                        Err(err) => {
+                            reply(&s, &format!("Voice: {err}"));
+                            open_command(&s);
+                        }
+                    }
+                }
+                0
+            }
+            TTS_DONE => {
+                InvalidateRect(hwnd, null(), 0);
+                0
+            }
+            WAKE_ERROR => {
+                s.settings.wake_enabled = false;
+                let _ = s.settings.save();
+                sync_audio_and_ui(&s);
+                refresh_settings_controls(&s);
+                reply(
+                    &s,
+                    "Wake detector stopped because the microphone could not be opened.",
+                );
                 0
             }
             TRANSCRIPT_DONE => {
@@ -1295,6 +2025,9 @@ unsafe extern "system" fn pet_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
             WM_DESTROY => {
                 hotkey::uninstall_ll_hook();
                 s.hold.reset();
+                s.tts.stop_now();
+                cancel_voice_command(&mut s);
+                s.wake.sync_state(false, true, false);
                 if let Some(rec) = s.recorder.take() {
                     rec.discard();
                 }

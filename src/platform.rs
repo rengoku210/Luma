@@ -110,6 +110,9 @@ impl Adapter for Windows {
                 }),
         }
     }
+    fn resolve_custom(&self, path: &Path) -> Option<PathBuf> {
+        valid(path.to_path_buf())
+    }
     fn windows(&self, path: &Path) -> Vec<Window> {
         let target = canonical(path);
         let mut scan = Scan {
@@ -188,11 +191,11 @@ unsafe extern "system" fn enum_window(hwnd: HWND, parameter: LPARAM) -> i32 {
         1
     }
 }
-pub fn choose_executable(owner: HWND, app: App) -> Result<bool, String> {
+unsafe fn pick_executable(owner: HWND, title_text: &str) -> Result<Option<PathBuf>, String> {
     unsafe {
         let mut file = [0u16; 32768];
         let filter = wide("Windows executable (*.exe)\0*.exe\0\0");
-        let title = wide(&format!("Choose the executable to use for {}", app.name()));
+        let title = wide(title_text);
         let mut dialog: OPENFILENAMEW = std::mem::zeroed();
         dialog.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
         dialog.hwndOwner = owner;
@@ -205,7 +208,7 @@ pub fn choose_executable(owner: HWND, app: App) -> Result<bool, String> {
         if GetOpenFileNameW(&mut dialog) == 0 {
             let code = CommDlgExtendedError();
             return if code == 0 {
-                Ok(false)
+                Ok(None)
             } else {
                 Err(format!("File picker error: {code}"))
             };
@@ -213,6 +216,30 @@ pub fn choose_executable(owner: HWND, app: App) -> Result<bool, String> {
         let end = file.iter().position(|c| *c == 0).unwrap_or(file.len());
         let path = valid(PathBuf::from(String::from_utf16_lossy(&file[..end])))
             .ok_or("Choose an absolute .exe path.")?;
+        Ok(Some(path))
+    }
+}
+
+pub fn choose_custom_executable(owner: HWND, alias: &str) -> Result<Option<PathBuf>, String> {
+    unsafe {
+        let title = if alias.trim().is_empty() {
+            "Choose a Windows executable for this alias".to_string()
+        } else {
+            format!("Choose the executable for '{alias}'")
+        };
+        pick_executable(owner, &title)
+    }
+}
+
+pub fn choose_executable(owner: HWND, app: App) -> Result<bool, String> {
+    unsafe {
+        let Some(path) = pick_executable(
+            owner,
+            &format!("Choose the executable to use for {}", app.name()),
+        )?
+        else {
+            return Ok(false);
+        };
         let message = wide(&format!(
             "Use this executable for {}?\n\n{}\n\nLuma will run this file when you request {}.",
             app.name(),

@@ -167,7 +167,7 @@ pub fn target_pcm_format() -> WAVEFORMATEX {
     }
 }
 
-fn map_hr(err: windows::core::Error) -> AudioError {
+pub(crate) fn map_hr(err: windows::core::Error) -> AudioError {
     let code = err.code();
     if code == E_ACCESSDENIED {
         AudioError::PermissionDenied
@@ -233,7 +233,16 @@ fn capture_thread(
     }
 }
 
-unsafe fn open_capture_client() -> Result<(IAudioClient, IAudioCaptureClient), AudioError> {
+pub(crate) fn rms_i16(samples: &[i16]) -> f32 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    let sum_sq: f64 = samples.iter().map(|&s| (s as f64) * (s as f64)).sum();
+    (sum_sq / samples.len() as f64).sqrt() as f32
+}
+
+pub(crate) unsafe fn open_capture_client() -> Result<(IAudioClient, IAudioCaptureClient), AudioError>
+{
     unsafe {
         let enumerator: IMMDeviceEnumerator =
             CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).map_err(map_hr)?;
@@ -261,9 +270,9 @@ unsafe fn open_capture_client() -> Result<(IAudioClient, IAudioCaptureClient), A
     }
 }
 
-unsafe fn drain_packets(
+pub(crate) unsafe fn read_packet(
     capture: &IAudioCaptureClient,
-    samples: &Mutex<Vec<i16>>,
+    on_samples: &mut impl FnMut(&[i16]),
 ) -> Result<bool, AudioError> {
     unsafe {
         let packet_frames = capture.GetNextPacketSize().map_err(map_hr)?;
@@ -276,22 +285,33 @@ unsafe fn drain_packets(
         capture
             .GetBuffer(&mut data, &mut frames, &mut flags, None, None)
             .map_err(map_hr)?;
-        {
-            let mut out = samples.lock().unwrap();
-            let remaining = MAX_SAMPLES.saturating_sub(out.len());
-            let take = (frames as usize).min(remaining);
-            if take > 0 {
-                if (flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) != 0 || data.is_null() {
-                    let new_len = out.len() + take;
-                    out.resize(new_len, 0);
-                } else {
-                    let slice = std::slice::from_raw_parts(data as *const i16, take);
-                    out.extend_from_slice(slice);
-                }
+        if frames > 0 {
+            if (flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) != 0 || data.is_null() {
+                let silence = vec![0i16; frames as usize];
+                on_samples(&silence);
+            } else {
+                let slice = std::slice::from_raw_parts(data as *const i16, frames as usize);
+                on_samples(slice);
             }
         }
         capture.ReleaseBuffer(frames).map_err(map_hr)?;
         Ok(true)
+    }
+}
+
+unsafe fn drain_packets(
+    capture: &IAudioCaptureClient,
+    samples: &Mutex<Vec<i16>>,
+) -> Result<bool, AudioError> {
+    unsafe {
+        read_packet(capture, &mut |slice| {
+            let mut out = samples.lock().unwrap();
+            let remaining = MAX_SAMPLES.saturating_sub(out.len());
+            let take = slice.len().min(remaining);
+            if take > 0 {
+                out.extend_from_slice(&slice[..take]);
+            }
+        })
     }
 }
 

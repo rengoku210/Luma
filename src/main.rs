@@ -9,7 +9,9 @@ mod request;
 mod settings;
 mod speech;
 mod sprite;
+mod tts;
 mod ui;
+mod wake;
 
 fn main() {
     if let Err(error) = ui::run() {

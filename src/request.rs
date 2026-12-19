@@ -20,6 +20,14 @@ pub struct Window {
 pub trait Adapter {
     fn time(&self) -> String;
     fn resolve(&self, app: App) -> Option<PathBuf>;
+    fn resolve_custom(&self, path: &std::path::Path) -> Option<PathBuf> {
+        (path.is_absolute()
+            && path.is_file()
+            && path
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("exe")))
+        .then(|| path.to_path_buf())
+    }
     fn windows(&self, path: &std::path::Path) -> Vec<Window>;
     fn launch(&mut self, path: &std::path::Path, args: &[&str]) -> Result<(), String>;
 }
@@ -52,20 +60,25 @@ impl Request {
             self.status = Status::Confirmed;
             return;
         }
-        let app = match self.intent {
-            Intent::Launch(app) => app,
-            _ => App::Brave,
+        let (name, path): (String, Option<PathBuf>) = match &self.intent {
+            Intent::Launch(app) => (app.name().into(), adapter.resolve(*app)),
+            Intent::YouTube => (App::Brave.name().into(), adapter.resolve(App::Brave)),
+            Intent::Custom { alias, path } => (alias.clone(), adapter.resolve_custom(path)),
+            Intent::Time => unreachable!(),
         };
-        let Some(path) = adapter.resolve(app) else {
+        let Some(path) = path else {
             self.status = Status::Failed;
-            self.reply = if self.intent == Intent::YouTube {
-                "I couldn't find Brave. Choose Brave's executable from the tray menu before opening YouTube."
-                    .into()
-            } else {
-                format!(
-                    "I couldn't find {}. Choose its executable from the tray menu.",
-                    app.name()
-                )
+            self.reply = match &self.intent {
+                Intent::YouTube => {
+                    "I couldn't find Brave. Choose Brave's executable from the tray menu before opening YouTube."
+                        .into()
+                }
+                Intent::Custom { alias, .. } => format!(
+                    "Saved executable for '{alias}' is missing. Pick it again in Settings."
+                ),
+                _ => format!(
+                    "I couldn't find {name}. Choose its executable from the tray menu."
+                ),
             };
             return;
         };
@@ -78,12 +91,12 @@ impl Request {
         match adapter.launch(&path, args) {
             Ok(()) => {
                 self.status = Status::Dispatched;
-                self.reply = format!("Sent the request to {}. Checking for a window…", app.name());
+                self.reply = format!("Sent the request to {name}. Checking for a window…");
                 self.path = Some(path);
             }
             Err(error) => {
                 self.status = Status::Failed;
-                self.reply = format!("I couldn't start {}: {error}", app.name());
+                self.reply = format!("I couldn't start {name}: {error}");
             }
         }
     }
@@ -94,11 +107,16 @@ impl Request {
         }
         let windows = adapter.windows(self.path.as_ref().unwrap());
         let new_window = windows.iter().any(|w| !self.baseline.contains(w));
-        if let Intent::Launch(app) = self.intent
+        let launch_name = match &self.intent {
+            Intent::Launch(app) => Some(app.name().to_string()),
+            Intent::Custom { alias, .. } => Some(alias.clone()),
+            _ => None,
+        };
+        if let Some(name) = &launch_name
             && new_window
         {
             self.status = Status::Confirmed;
-            self.reply = format!("A new {} window appeared.", app.name());
+            self.reply = format!("A new {name} window appeared.");
             return;
         }
         if elapsed_ms < 5000 {
@@ -111,19 +129,13 @@ impl Request {
             } else {
                 "I sent YouTube to Brave. I couldn't verify the tab.".into()
             };
-        } else if let Intent::Launch(app) = self.intent {
+        } else if let Some(name) = launch_name {
             if windows.iter().any(|w| self.baseline.contains(w)) {
                 self.status = Status::Confirmed;
-                self.reply = format!(
-                    "{} is already running; I can see its existing window.",
-                    app.name()
-                );
+                self.reply = format!("{name} is already running; I can see its existing window.");
             } else {
                 self.status = Status::Unverified;
-                self.reply = format!(
-                    "I sent the request to {}. I couldn't confirm a window.",
-                    app.name()
-                );
+                self.reply = format!("I sent the request to {name}. I couldn't confirm a window.");
             }
         }
     }

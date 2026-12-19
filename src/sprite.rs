@@ -95,6 +95,28 @@ pub fn frame_for(blink: bool, listening: bool) -> [[u8; 48]; 48] {
     }
     p
 }
+
+pub fn frame_for_status(
+    blink: bool,
+    listening: bool,
+    talking: bool,
+    muted: bool,
+) -> [[u8; 48]; 48] {
+    let mut p = frame_for(blink, listening);
+    if talking && !listening {
+        // Open mouth slightly and show active warm speech dot.
+        paint_rect(&mut p, 24, 27, 3, 2, 1);
+        p[27][25] = 14;
+        paint_rect(&mut p, 40, 4, 5, 5, 1);
+        paint_rect(&mut p, 41, 5, 3, 3, 12);
+    }
+    if muted && !listening {
+        // Small muted bar indicator in top-right badge.
+        paint_rect(&mut p, 40, 4, 5, 5, 1);
+        paint_rect(&mut p, 41, 6, 3, 1, 14);
+    }
+    p
+}
 #[cfg(test)]
 mod tests {
     use super::*;
